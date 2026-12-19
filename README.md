@@ -10,7 +10,7 @@ The full project plan (phases, cost guardrails, session runbook, templates) is i
 
 | Path | What |
 |---|---|
-| `bootstrap/` | One-time, long-lived: S3 state bucket, AWS Budget alerts. Local state. |
+| `bootstrap/` | Long-lived, survives every teardown: S3 state bucket, AWS Budget alerts, EC2 Spot service-linked role, ECR repos. Local state. |
 | `envs/lab/` | The ephemeral lab environment (remote state in S3). |
 | `modules/` | `network`, `cluster`, `platform-iam`, `argocd-bootstrap` (added from Phase 1). |
 | `scripts/` | `up.sh`, `down.sh`, `leak-check.sh` (added from Phase 1). |

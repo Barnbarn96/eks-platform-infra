@@ -21,3 +21,15 @@ variable "budget_alert_thresholds_usd" {
   type        = list(number)
   default     = [10, 25, 50]
 }
+
+variable "app_repositories" {
+  description = "ECR repositories to create, one per app service"
+  type        = list(string)
+  default     = ["web", "items"]
+}
+
+variable "ecr_keep_images" {
+  description = "Images kept per ECR repository; older ones expire"
+  type        = number
+  default     = 20
+}

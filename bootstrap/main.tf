@@ -150,3 +150,47 @@ resource "aws_iam_service_linked_role" "spot" {
   aws_service_name = "spot.amazonaws.com"
   description      = "Lets EC2 launch spot instances (needed by Karpenter)"
 }
+
+# -----------------------------------------------------------------------------
+# Container registries for the app services
+# -----------------------------------------------------------------------------
+# Here, not in envs/lab, because images must survive every lab teardown: the
+# next `up.sh` pulls the same tags ArgoCD was pointing at. Storage for a few
+# small images costs cents a month.
+
+resource "aws_ecr_repository" "app" {
+  for_each = toset(var.app_repositories)
+
+  name = each.key
+
+  # A tag means one image forever. Re-pushing `abc1234` with different
+  # content is rejected, so the tag in git always says exactly what ran.
+  image_tag_mutability = "IMMUTABLE"
+
+  # Free basic scanning (OS package CVEs) on every push
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+
+  # Lets `terraform destroy` remove a repo that still holds images. Only
+  # matters if you ever tear down bootstrap itself.
+  force_delete = true
+}
+
+resource "aws_ecr_lifecycle_policy" "app" {
+  for_each   = aws_ecr_repository.app
+  repository = each.value.name
+
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "Keep the last ${var.ecr_keep_images} images"
+      selection = {
+        tagStatus   = "any"
+        countType   = "imageCountMoreThan"
+        countNumber = var.ecr_keep_images
+      }
+      action = { type = "expire" }
+    }]
+  })
+}
