@@ -1,35 +1,33 @@
-# EKS Production Lab — Project Plan
+# EKS Production Lab: Project Plan (lean)
 
-> **Purpose:** Close the "no production Kubernetes" gap by building, operating, upgrading, and deliberately breaking a production-shaped EKS platform, then documenting it well enough to talk through in an interview.
+> **Purpose:** Close the "no production Kubernetes" gap by running, upgrading and deliberately breaking a production-shaped EKS platform, then documenting it well enough to talk through in an interview.
 >
-> **What this is not:** a claim of production experience. It's evidence that you've hit the problems production Kubernetes engineers deal with, and that you handle them in a disciplined, production-like way.
+> **What this is not:** a claim of production experience, and not a delivery-pipeline or app-development project. Every task below either produces an interview artifact or is needed for one. Anything else goes in **Optional extras** (§10), which do not count towards done.
 
 ---
 
 ## 1. Outcomes
 
-By the end, the repo should contain these artifacts. Interviewers care about these, not the cluster itself:
-
 | Artifact | Why it matters |
 |---|---|
-| Terraform for VPC + EKS + IAM, reproducible from zero | Shows IaC discipline and AWS depth (your existing strength) |
-| GitOps repo (ArgoCD app-of-apps) managing all platform add-ons and the demo app | Shows how real platform teams operate clusters |
-| **Upgrade log**: one full EKS minor-version upgrade, step by step | The most common gap production interviewers probe |
-| **6–8 postmortems** from induced failures | Shows you can talk about incidents with depth |
-| Runbooks (spin-up, teardown, node drain, rollback, upgrade) | Shows operational maturity |
-| Architecture diagram + ADRs (decision records) | Shows you can justify trade-offs |
-| Triage agent run against real EKS failures | Ties your two side projects into one story |
+| Terraform for VPC + EKS + IAM, reproducible from zero ✅ | IaC discipline and AWS depth |
+| GitOps repo (ArgoCD app-of-apps) for platform add-ons and the demo app ✅ (platform) | How real platform teams run clusters |
+| **Upgrade log**: one EKS minor-version upgrade under load | The most common thing production interviewers probe |
+| **6 postmortems** (2 done: PM-001, PM-002) | Shows you can talk about incidents in depth |
+| Runbooks: spin-up/teardown, node drain, pods stuck Pending, rollback, upgrade | Operational maturity |
+| README with architecture diagram + a few short ADRs | Shows you can justify trade-offs |
 
 ---
 
 ## 2. Guiding principles
 
-1. **Ephemeral by default.** The cluster exists only during work sessions. Everything must come back with `terraform apply` + ArgoCD sync, with no manual clicks.
-2. **Everything as code.** If you did something in the console, it didn't happen. Write it down, then codify it.
-3. **Ops over build.** Spend at least half the total time on Phases 5–6 (day-2 ops and failure drills). That's the production experience part.
-4. **Write it down while it's fresh.** Postmortems and the upgrade log get written the same session, not later.
-5. **The app keeps its own repo.** The three app services (`web`, `items`, `feed`) live in one app repo (today's `nodejs_with_kind`), which owns their source, image builds and manifests, each with an `overlays/eks/`. The platform gitops repo only holds the ArgoCD `Application`s that point at those overlays. Don't copy the app's manifests into the platform repo.
-6. **Everything here is your own work.** Ideas and architectures are fair game; code, data and wording from interview exercises, courses or tutorials are not. Write it yourself.
+1. **Ephemeral by default.** The cluster exists only during work sessions and comes back with `up.sh` + ArgoCD sync, with no console clicks.
+2. **Everything as code.** If you did it in the console, it didn't happen.
+3. **Ops over build.** The app is a target for operations, not a product. Once it runs on the cluster, stop writing app code.
+4. **Write it down the same session.** Postmortems and the upgrade log are written while they're fresh.
+5. **Three repos, one concern each.** `eks-platform-infra` is AWS (Terraform). `eks-platform-gitops` is everything that runs in the cluster, including the apps' manifests. `eks-platform-apps` is source code, tests and Dockerfiles, with no Kubernetes YAML. Images are built and pushed **by hand** for now, and you bump image tags in the gitops repo yourself.
+6. **Stop planning, start operating.** Change this plan only when something you *did* proves it wrong.
+7. **Everything here is your own work.** Ideas are fair game; code and wording from courses, tutorials or interview exercises are not.
 
 ---
 
@@ -37,417 +35,275 @@ By the end, the repo should contain these artifacts. Interviewers care about the
 
 ```mermaid
 flowchart TB
-  subgraph AWS["AWS account (lab)"]
+  subgraph AWS["AWS account (lab, us-east-1)"]
     subgraph VPC["VPC (2 AZs)"]
       subgraph Public["Public subnets"]
-        ALB["ALB (from AWS LB Controller)"]
+        ALB["ALB (from AWS LB Controller), HTTP"]
         NAT["NAT Gateway (single)"]
       end
       subgraph Private["Private subnets"]
         subgraph EKS["EKS cluster"]
-          SYS["Managed node group: system (2x small, on-demand)"]
+          SYS["Managed node group: system (2x, on-demand, tainted)"]
           KARP["Karpenter-provisioned nodes (spot)"]
           subgraph APP["App namespace (on Karpenter nodes)"]
             WEB["web"]
             ITEMS["items"]
-            FEED["feed"]
-            PG[("Postgres StatefulSet + EBS")]
+            PG[("Postgres StatefulSet + EBS gp3")]
           end
         end
       end
     end
-    R53["Route 53 hosted zone: lab.thisisadomain.men"]
-    SM["Secrets Manager + KMS"]
-    ECR["ECR"]
+    SM["Secrets Manager"]
+    ECR["ECR (web, items)"]
     S3["S3 (Terraform state)"]
   end
 
-  CF["Cloudflare: thisisadomain.men (registrar + apex DNS)"] -->|NS delegation for lab.| R53
-  GH["GitHub: gitops repo + app repo"] -->|sync manifests| ARGO["ArgoCD (in cluster)"]
+  DEV["You (laptop)"] -->|docker buildx --push| ECR
+  DEV -->|commit image tag| GH["GitHub: eks-platform-gitops"]
+  GH -->|sync| ARGO["ArgoCD (in cluster)"]
   ARGO --> EKS
-  CI["GitHub Actions (OIDC role)"] -->|push images| ECR
-  ECR -->|nodes pull images| KARP
-  ALB --> WEB
-  WEB --> ITEMS
-  WEB --> FEED
-  ITEMS --> PG
-  FEED -->|via NAT| EXTAPI["External public API"]
-  EXTDNS["ExternalDNS"] --> R53
+  ECR -->|node role pulls| KARP
+  User((Internet)) --> ALB --> WEB --> ITEMS --> PG
   ESO["External Secrets"] --> SM
-  CM["cert-manager"] -->|DNS-01| R53
-  User((Internet)) --> ALB
 ```
 
-**Key design choices (write ADRs for each):**
+**Key design choices (one short ADR each, in your own words):**
 
-- **System node group + Karpenter.** A small managed node group runs ArgoCD, Karpenter, CoreDNS, and controllers (this avoids the problem of Karpenter needing a node to run on). App workloads land on Karpenter spot nodes.
-- **EKS Pod Identity as default, IRSA for one controller.** Pod Identity is the newer approach. Using IRSA for one component (e.g. ExternalDNS) means you can explain both, since many production clusters still run IRSA.
-- **DNS split: Cloudflare for the apex, Route 53 for `lab.`.** The domain `thisisadomain.men` is registered at Cloudflare, and the apex stays there (it hosts redirects like `/linkedin`). The `lab.thisisadomain.men` subdomain is delegated to a Route 53 hosted zone with 4 `NS` records in Cloudflare. ExternalDNS and cert-manager only touch Route 53, so the lab keeps its AWS/IAM story and can never break the apex. This is how many companies split DNS ownership between teams.
-- **Postgres in the cluster, not RDS.** For the lab: a StatefulSet starts in minutes, adds nothing to teardown risk, and exposes the stateful-Kubernetes problems (EBS AZ pinning, node loss with a volume attached) that RDS hides. Write an ADR saying production would use RDS (backups, Multi-AZ failover, patching, a lifecycle independent of the cluster).
-- **Single NAT gateway.** A cost trade-off. Note in an ADR that production would use one per AZ, and explain why.
-- **Start one minor version behind latest.** This leaves room for a real upgrade in Phase 5. Avoid versions in *extended support*, which charge a much higher control-plane rate.
+- **System node group + Karpenter.** The system group runs ArgoCD, Karpenter, CoreDNS and controllers (Karpenter can't provision the node it runs on). Apps land on Karpenter spot nodes.
+- **EKS Pod Identity** for every controller. Be ready to explain how IRSA differs (OIDC token exchange vs the Pod Identity agent), because many production clusters still run IRSA.
+- **Postgres in the cluster, not RDS.** It exposes the stateful problems RDS hides (EBS AZ pinning, a node lost with a volume attached). Production would use RDS: backups, Multi-AZ failover, patching, a lifecycle independent of the cluster.
+- **Single NAT gateway.** A cost trade-off; production would run one per AZ.
+- **No custom domain or TLS.** The ALB's own DNS name over HTTP is enough to trace internet → ALB → target group → pod. Access is limited to your own IP with `inbound-cidrs`, since the app has no authentication. Production would add Route 53, ExternalDNS and ACM or cert-manager.
+- **Manual image builds.** CI with GitHub OIDC is something you already understand from work; it adds nothing new about operating Kubernetes.
 
 ---
 
 ## 4. Repository layout
 
-Two repos, mirroring how platform teams usually split infra from cluster state.
-
 ```
 eks-platform-infra/                 # Terraform
-├── bootstrap/                      # long-lived: state bucket, budgets, Spot role, Route 53 lab zone, ECR repos, GitHub OIDC role
-├── envs/lab/
-│   ├── main.tf                     # wires modules together
-│   ├── versions.tf                 # pinned provider + module versions
-│   ├── backend.tf                  # S3 backend, use_lockfile = true
-│   └── terraform.tfvars
+├── bootstrap/                      # long-lived: state bucket, budgets, Spot service-linked role, ECR repos
+├── envs/lab/                       # the ephemeral environment (S3 backend, use_lockfile = true)
 ├── modules/
-│   ├── network/                    # wraps terraform-aws-modules/vpc
-│   ├── cluster/                    # wraps terraform-aws-modules/eks, access entries, add-ons
-│   ├── platform-iam/               # Pod Identity associations + IRSA role(s)
-│   └── argocd-bootstrap/           # helm_release for ArgoCD + root app ONLY
-├── scripts/
-│   ├── up.sh
-│   ├── down.sh                     # ordered teardown (see §8)
-│   └── leak-check.sh               # finds orphaned LBs, ENIs, EBS volumes, DNS records
-└── docs/
-    ├── adr/
-    ├── runbooks/
-    ├── postmortems/
-    └── upgrade-log.md
+│   ├── network/                    # VPC, subnets, single NAT, S3 gateway endpoint
+│   ├── cluster/                    # EKS, access entries, managed add-ons, system node group
+│   ├── platform-iam/               # Pod Identity associations
+│   └── argocd-bootstrap/           # ArgoCD + root app ONLY
+├── scripts/                        # up.sh, down.sh, leak-check.sh
+└── docs/                           # adr/, runbooks/, postmortems/, upgrade-log.md
 
 eks-platform-gitops/                # ArgoCD source of truth
-├── root-app.yaml                   # app-of-apps (reference copy; Terraform creates it)
+├── root-app.yaml
 ├── argocd-apps/
 │   ├── platform/                   # one Application per add-on
-│   └── apps/                       # one pointer per service, into the app repo
-│       ├── web.yaml
-│       ├── items.yaml              # includes the Postgres component
-│       └── feed.yaml
-└── platform/
-    ├── aws-load-balancer-controller/
-    ├── external-dns/
-    ├── cert-manager/
-    ├── external-secrets/
-    ├── karpenter/                  # + NodePool / EC2NodeClass
-    ├── metrics-server/
-    └── kube-prometheus-stack/
+│   └── apps/                       # web.yaml, items.yaml (items includes Postgres)
+├── platform/                       # Helm values + config for each add-on
+└── apps/
+    ├── web/                        # Deployment, Service, Ingress, HPA, PDB
+    ├── items/                      # Deployment, Service, HPA, PDB, ExternalSecret
+    └── postgres/                   # StatefulSet, headless Service, PDB
 
-nodejs_with_kind/                   # app repo (consider renaming); source, Dockerfiles, CI
-├── services/
-│   ├── web/                        # today's kind-api, extended
-│   ├── items/
-│   └── feed/
-├── .github/workflows/              # multi-arch build -> ECR (OIDC) -> bump tags in overlays/eks
-└── gitops/apps/
-    ├── web/{base,overlays/{dev,prod,eks}}
-    ├── items/{base,overlays/eks}
-    ├── feed/{base,overlays/eks}
-    └── components/postgres/        # StatefulSet, headless Service, PDB, ExternalSecret
+eks-platform-apps/                  # source, tests, Dockerfiles; CI runs tests only
+└── services/{web,items}/
 ```
 
-**Rules:**
-- Terraform installs ArgoCD and the root app, plus the IAM those add-ons need. Everything inside the cluster after that is ArgoCD's job.
-- The platform repo decides *which* apps run on the cluster. The app repo decides *how* the app is deployed.
-
-Keep both boundaries clean, because interviewers ask about them.
+**Boundaries:** Terraform installs ArgoCD, the root app and the IAM add-ons need; everything inside the cluster after that is ArgoCD's job. The apps repo only produces images; the only thing you change in the gitops repo for a deploy is an image tag.
 
 ---
 
-## 5. Cost plan and guardrails
-
-Approximate figures; check current AWS pricing for your region before starting. `us-east-1` is cheaper than `ap-southeast-1` and is fine for a lab.
+## 5. Cost and guardrails
 
 | Item | Approx. cost | Notes |
 |---|---|---|
-| EKS control plane | ~US$0.10/hr (standard support) | Much higher in extended support. Avoid. |
-| NAT gateway | ~US$0.045–0.06/hr + data | Biggest hidden cost. One only. |
-| System nodes (2x t3.medium / t4g.medium) | ~US$0.08–0.10/hr total on-demand | Graviton (t4g) is cheaper if your images are multi-arch |
-| Karpenter spot nodes | Usually cents per hour | Cap with NodePool `limits` |
+| EKS control plane | ~US$0.10/hr (standard support) | Avoid versions in extended support |
+| NAT gateway | ~US$0.045/hr + data | One only |
+| System nodes (2x t4g.medium) | ~US$0.07/hr total | |
+| Karpenter spot nodes | Cents per hour | Capped by NodePool `limits` |
 | ALB | ~US$0.02/hr + LCU | Only while an Ingress exists |
-| Route 53 hosted zone (`lab.` subdomain) | US$0.50/month | The domain itself is at Cloudflare (registrar fee only) |
-| Secrets Manager | US$0.40/secret/month | 2 secrets: Postgres password, feed token (~US$0.80/month) |
-| EBS gp3 for Postgres | ~US$0.08/GB-month, prorated | 10 GB, only while the cluster runs; `down.sh` deletes it |
-| S3 state, ECR (3 repos) | Pennies | Lifecycle policy keeps images from piling up |
+| EBS gp3 (Postgres, 10 GB) | Prorated, pennies | `down.sh` deletes the PVC |
+| Secrets Manager | US$0.40/secret/month | 1 secret |
+| S3 state, ECR | Pennies | ECR lifecycle policy keeps the last 20 images |
 
-**Rough session cost:** a few US dollars per 6–8 hour session. **Target total budget:** under US$50 for the whole project.
-
-**Guardrails (set up in Phase 0, before anything else):**
-
-- [ ] AWS Budget with alerts at US$10 / 25 / 50 to your email
-- [ ] Every resource tagged `project=eks-lab` (default tags in the provider block)
-- [ ] `down.sh` + `leak-check.sh` run at the end of *every* session
-- [ ] Phone reminder after each session: "Did you destroy the cluster?"
-- [ ] Optional: a scheduled Lambda or EventBridge rule that alerts you if an EKS cluster tagged `eks-lab` exists past midnight
+**Target total budget:** under US$50. Guardrails already in place: budget alerts at US$10/25/50, `project=eks-lab` default tags, `down.sh` + fail-closed `leak-check.sh` at the end of every session.
 
 ---
 
 ## 6. Phases
 
-Estimated at ~2 sessions per week. Adjust to your pace.
+### Done ✅
 
-### Phase 0 — Foundations (½ session)
+- **Phase 0, foundations:** state bucket, budget alerts, lab backend, EC2 Spot service-linked role (from PM-001).
+- **Phase 1, network and cluster:** VPC across 2 AZs, EKS 1.36, access entries, managed add-ons, tainted system node group, control-plane logging, `up.sh` / `down.sh` / `leak-check.sh`.
+- **Phase 2, platform via GitOps:** ArgoCD app-of-apps with sync waves; AWS LB Controller, Karpenter (spot + on-demand fallback, CPU limits, consolidation), External Secrets, metrics-server, kube-prometheus-stack, all on Pod Identity. First clean run 2026-11-21 (PM-001, PM-002).
 
-- [ ] Dedicated AWS account (or at least a dedicated IAM Identity Center user with MFA). Never use root.
-- [ ] `bootstrap/`: S3 state bucket (versioning + encryption, `use_lockfile = true`), budget alarms
-- [x] Register a domain: `thisisadomain.men` at Cloudflare. The Route 53 hosted zone for `lab.` is created in Phase 3, when something first needs it.
-- [ ] Account prerequisites in `bootstrap/`: the EC2 Spot service-linked role (`spot.amazonaws.com`). Without it, every Karpenter spot launch fails and silently falls back to on-demand; see PM-001.
-- [ ] GitHub Actions OIDC role: moved to Phase 3b, where it becomes required (CI pushes images to ECR). Optionally extend it so `terraform plan` runs on PRs.
-- [ ] Write **ADR-001: Why ephemeral lab, what's out of scope**
+Still open from these phases:
+- [ ] Review ADR-001 (`docs/adr/001-ephemeral-lab-and-scope.md`, drafted 2026-12-19), rewrite anything you don't agree with in your own words, then mark it Accepted
+- [ ] Confirm the next Karpenter node comes up as `spot` (PM-001 action item; the Spot role was applied 2026-11-21)
+- [ ] Remove the cert-manager Application from the gitops repo (nothing uses it without a domain)
 
-**Done when:** `terraform init` works against remote state and budget alarms are live.
-
----
-
-### Phase 1 — Network and cluster (1–2 sessions)
-
-- [ ] `network` module: VPC across 2 AZs, public/private subnets, single NAT, subnet tags for the LB controller (`kubernetes.io/role/elb`, `kubernetes.io/role/internal-elb`) and Karpenter discovery (`karpenter.sh/discovery`)
-- [ ] `cluster` module:
-  - EKS one minor version behind latest
-  - **Access entries** (not the old `aws-auth` ConfigMap) for your admin role
-  - Managed node group `system`: 2 nodes, on-demand, label `node-role=system`, taint `CriticalAddonsOnly=true:NoSchedule`. Every platform add-on tolerates the taint and selects the label, so app pods can only land on Karpenter nodes.
-  - EKS managed add-ons: `vpc-cni`, `coredns`, `kube-proxy`, `eks-pod-identity-agent`, `aws-ebs-csi-driver`
-  - Control plane logging: `api`, `audit`, `authenticator` to CloudWatch (short retention)
-- [ ] Pin every provider and module version
-- [ ] `up.sh`: `terraform apply` → `aws eks update-kubeconfig`
-
-**Done when:** `kubectl get nodes` shows 2 Ready nodes, and `down.sh` → `up.sh` works from zero in under ~20 minutes.
-
-**Learning checkpoints (be able to explain):** VPC CNI IP allocation and why pods get VPC IPs; access entries vs `aws-auth`; why the control plane is AWS-managed and what that means for upgrades.
+**Learning checkpoints:** VPC CNI and why pods get VPC IPs; access entries vs `aws-auth`; Pod Identity vs IRSA; why sync waves matter; how Karpenter picks instance types.
 
 ---
 
-### Phase 2 — Platform add-ons via GitOps (2 sessions)
+### Phase 3: Workload on the cluster (2 sessions)
 
-- [ ] `argocd-bootstrap` module: Helm-install ArgoCD and apply `root-app.yaml`
-- [ ] `platform-iam` module: IAM roles + Pod Identity associations for:
-  - AWS Load Balancer Controller
-  - Karpenter (plus node IAM role, instance profile, SQS interruption queue + EventBridge rules)
-  - External Secrets (read-only to `eks-lab/*` secrets + KMS decrypt)
-  - EBS CSI driver
-- [ ] In the gitops repo, add each add-on as an ArgoCD Application with pinned chart versions. Use **sync waves** so CRDs and controllers come up before resources that depend on them.
-- [ ] Karpenter `NodePool` (spot + on-demand fallback, CPU `limits` as a cost cap, consolidation enabled) and `EC2NodeClass`
-- [ ] cert-manager installed (controller only; its DNS-01 IAM and `ClusterIssuer`s move to Phase 3)
-- [ ] `metrics-server`, `kube-prometheus-stack` (Grafana not exposed publicly; use port-forward)
+A small app: one public service, one backend, one database. That's enough for a service dependency, a stateful component and a real secret. **No more app features after this phase.**
 
-Moved to Phase 3: everything that needs the domain (Route 53 zone, cert-manager DNS-01 IAM + `ClusterIssuer`s, ExternalDNS). None of it does anything until an app has an Ingress, and one Ingress tests the whole DNS → ALB → TLS path at once.
+**3a. Finish the app (local, no AWS)**
+- [x] `items`: CRUD on Postgres, `/ready` checks the DB, `/health` doesn't, pool closed on SIGTERM
+- [x] `web`: calls `items` with a 2s timeout and shows its data; 502/504 error page if `items` fails (no fallback, no retries). Its `/ready` deliberately ignores `items`
 
-**Done when:** all ArgoCD apps are Healthy/Synced after a fresh `up.sh` with no manual steps. ✅ First passed 2026-11-21 (see PM-001 and PM-002 for what that run found).
+**3b. Images (by hand)**
+- [ ] `bootstrap/`: ECR repos `web` and `items`, immutable tags, scan on push, lifecycle policy keeping the last 20 images (written; run `terraform apply` in `bootstrap/`)
+- [x] Node roles can pull from ECR: the system node group gets `AmazonEC2ContainerRegistryReadOnly` and Karpenter's node role `AmazonEC2ContainerRegistryPullOnly`, both by default from the EKS module
+- [ ] Build and push from your laptop (Docker Desktop running), tagged with the apps repo's git short SHA:
+  `aws ecr get-login-password --profile eks-lab | docker login --username AWS --password-stdin <acct>.dkr.ecr.us-east-1.amazonaws.com`
+  `docker buildx build --platform linux/amd64,linux/arm64 -t <acct>.dkr.ecr.us-east-1.amazonaws.com/<svc>:<sha> --push .`
+  (If multi-arch builds are slow, restrict the NodePool to `arm64` and build only `linux/arm64`.)
 
-**Learning checkpoints:** how Pod Identity and IRSA differ in mechanism (agent vs OIDC token exchange); why sync waves matter; how Karpenter decides instance types.
+**3c. Manifests** (`eks-platform-gitops/apps/`, plus `argocd-apps/apps/web.yaml` and `items.yaml`)
+- [ ] Postgres: StatefulSet with `volumeClaimTemplate` (gp3), headless Service, requests/limits, probes, pinned image, PDB that blocks voluntary eviction
+- [ ] `ExternalSecret` for the Postgres password (Secrets Manager `eks-lab/*`), read by `items` and Postgres
+- [ ] `web` and `items`: 2 replicas, requests and limits chosen deliberately (write down why), liveness/readiness/startup probes (**liveness never checks dependencies**), basic `securityContext` (non-root, drop all capabilities)
+- [ ] Rolling update settings (`maxSurge`/`maxUnavailable`), `terminationGracePeriodSeconds` + `preStop` sleep so pods drain cleanly behind the ALB
+- [ ] `PodDisruptionBudget` and CPU `HorizontalPodAutoscaler` for `web` and `items`
+- [ ] `Ingress` for `web` only (`ingressClassName: alb`, internet-facing, HTTP), restricted to your public IP:
+  `alb.ingress.kubernetes.io/inbound-cidrs: <your-ip>/32` (find it with `curl -s https://checkip.amazonaws.com`; your laptop's `192.168.x.x` address is not it). The LB controller writes this into the ALB's security group instead of `0.0.0.0/0`, which keeps scanners out of your metrics and stops strangers writing to `items`. If the ALB suddenly times out, check whether your IP changed before anything else. Change it in git, never in the console (the controller overwrites console edits).
+- [ ] `up.sh`: print the ALB address at the end (`kubectl get ingress`); it changes every session and takes 2–3 minutes to resolve after deploy
+- [ ] `down.sh`: confirm the Ingress → ALB and PVC → EBS steps leave nothing behind (`leak-check.sh` clean)
 
----
+**Done when:** the ALB URL shows data from `items`, and a rolling deploy of `web` and of `items` causes zero failed requests (`hey` or `k6` running during the deploy).
 
-### Phase 3 — Production-shaped workload (2–3 sessions)
-
-A small three-service app, written from scratch (not copied from any interview exercise or tutorial), so the cluster has services calling each other, a stateful dependency, an outbound internet dependency and real secrets. That's where most real incidents come from.
-
-```
-                      ALB (Ingress, TLS)  demo.lab.thisisadomain.men
-                              │
-                     web  (today's kind-api, extended)
-                     /                         \
-      items  (CRUD API)                     feed  (calls an external public API)
-             │                                    │  requires X-Auth-Token from web
-      Postgres StatefulSet + EBS gp3              └── outbound via NAT, port 443
-```
-
-| Service | Role | Depends on | Secrets |
-|---|---|---|---|
-| `web` | The only public service. Renders data from both backends; degrades gracefully if either is down. | `items`, `feed` | feed token |
-| `items` | CRUD over a single table | Postgres | Postgres password |
-| `feed` | Fetches and caches data from an external public API | The internet | feed token (validates it) |
-| `postgres` | StatefulSet, 1 replica, EBS volume | — | Postgres password |
-
-All three app services are Node.js and use **plain `Deployment`s** (Argo Rollouts and canaries are an optional Phase 5 item). **Postgres** rather than SQL Server: arm64 image, about half the memory, and the stateful lessons are the same.
-
-**3a. DNS and TLS (moved from Phases 0 and 2)**
-- [ ] `bootstrap/`: Route 53 hosted zone for `lab.thisisadomain.men` (long-lived, survives teardown)
-- [ ] Cloudflare: add 4 `NS` records for `lab` pointing at the zone's Route 53 name servers. Verify with `nslookup -type=NS lab.thisisadomain.men`.
-- [ ] `platform-iam`: cert-manager Pod Identity role (Route 53 DNS-01, scoped to the `lab.` zone) and **ExternalDNS via IRSA** (deliberately, to learn both)
-- [ ] gitops: ExternalDNS Application (`domainFilters: [lab.thisisadomain.men]`, `policy: sync`, TXT ownership registry)
-- [ ] gitops: cert-manager `ClusterIssuer`s, Let's Encrypt **staging** first, then production (staging avoids rate limits while you debug)
-- [ ] `leak-check.sh`: fill in the ExternalDNS record check, and test it by leaving a record behind on purpose
-
-**3b. Build and delivery**
-- [ ] `bootstrap/`: ECR repositories `web`, `items`, `feed` (long-lived so images survive teardown), immutable tags, lifecycle policy keeping the last 20 images
-- [ ] `bootstrap/`: GitHub Actions OIDC provider + role scoped to the app repo, allowed to push to those three repos only. No AWS keys stored in GitHub.
-- [ ] CI builds **multi-arch images** (arm64 + amd64; system nodes are Graviton, Karpenter may launch either), pushes to ECR tagged with the git SHA, then commits the new tags to each service's `overlays/eks/`
-- [ ] Confirm the system and Karpenter node roles can pull from ECR (`AmazonEC2ContainerRegistryReadOnly`)
-
-**3c. The services**
-- [ ] Restructure the app repo (consider renaming `nodejs_with_kind`, since it's no longer only KIND): `services/web`, `services/items`, `services/feed`, plus `gitops/apps/<service>/{base,overlays/eks}` and a `postgres` component
-- [ ] `web`: extend kind-api to call `items` and `feed` with **explicit timeouts** and a fallback when a backend fails (the page still renders, with that section marked unavailable)
-- [ ] `items`: CRUD on Postgres; creates its table on startup (`CREATE TABLE IF NOT EXISTS`; production would use migrations); connection pool closed on SIGTERM
-- [ ] `feed`: calls an external public API with a timeout and a short in-memory cache; rejects requests without a valid `X-Auth-Token`
-- [ ] Every service: RED metrics (+ dependency latency/error metrics), `/health` (process only) and `/ready` (includes its dependencies), graceful SIGTERM drain, structured logs
-- [ ] Every service: fault endpoints for the drills: `/leak` (allocate memory), `/cpu` (burn CPU), `/slow?ms=` (add latency), all off unless `FAULTS_ENABLED=true`
-- [ ] Postgres: StatefulSet with `volumeClaimTemplate` (gp3), headless Service, requests/limits, probes, pinned image version
-- [ ] `ExternalSecret`s: Postgres password (read by `items` and Postgres) and the feed token (read by `web` and `feed`) from Secrets Manager `eks-lab/*`
-- [ ] gitops: three pointer Applications in `argocd-apps/apps/` (`web`, `items`, `feed`); Postgres ships with `items`
-
-**3d. Production hardening (per service)**
-- [ ] `Ingress` for `web` only (ALB, `ingressClassName: alb`) → ExternalDNS creates the record → cert-manager issues TLS
-- [ ] Resource **requests and limits** chosen deliberately (write down why)
-- [ ] Liveness, readiness, and startup probes. **Liveness never checks dependencies**, or a DB outage restarts every pod.
-- [ ] `HorizontalPodAutoscaler` on CPU for `web`, `items`, `feed`
-- [ ] `PodDisruptionBudget` per service; Postgres gets one that blocks voluntary eviction, so drains are a deliberate decision
-- [ ] `topologySpreadConstraints` across AZs and nodes for the stateless services
-- [ ] Rolling update strategy (`maxSurge`/`maxUnavailable`) and `terminationGracePeriodSeconds` + `preStop` hook for clean draining behind the ALB
-- [ ] `securityContext`: non-root, read-only root FS, drop all capabilities (Postgres needs a writable data volume; document its exceptions)
-- [ ] `NetworkPolicy`: default-deny in the app namespace, then allow only ALB → `web`, `web` → `items`, `web` → `feed`, `items` → Postgres, `feed` → internet:443, and DNS for all
-- [ ] `down.sh`: confirm its PVC step releases the Postgres EBS volume, and `leak-check.sh` shows no unattached volumes
-
-**Done when:** `https://demo.lab.thisisadomain.men` shows data from both backends over valid TLS, and survives a rolling deploy of **each** service with zero failed requests (verify with `k6` or `hey` running during the deploy).
-
-**Learning checkpoints:** readiness vs liveness when a dependency is down; why EBS volumes pin a pod to one AZ; how a timeout in `web` turns a slow `feed` into a degraded page instead of an outage; how GitHub OIDC replaces stored AWS keys.
+**Learning checkpoints:** readiness vs liveness when a dependency is down; why EBS pins a pod to one AZ; how nodes pull from ECR with the node role.
 
 ---
 
-### Phase 4 — Observability and alerting (1 session)
+### Phase 4: Minimum observability (½ session)
 
-- [ ] `ServiceMonitor`s for `web`, `items`, `feed`, plus `postgres-exporter` for the database
-- [ ] Grafana dashboards: cluster, node, and workload views (built-in kube-prometheus-stack dashboards are fine) plus one custom **call-graph dashboard**: `web` RPS, error rate and p95 latency at the top, then each dependency's latency and errors as `web` sees them (`items`, `feed`, Postgres), so cause and effect sit on one screen
-- [ ] Alertmanager rules you understand line by line:
-  - Pod crash-looping
-  - Deployment replicas mismatch
-  - Node NotReady
-  - High 5xx rate on `web`
-  - Dependency errors or latency high (`web` → `items` / `feed`)
-  - Postgres down, or its volume over 80% full
-  - On-demand Karpenter nodes present for more than 15 min (from PM-001)
-  - Certificate expiring within N days
-- [ ] Route alerts to a free channel (Discord/Slack webhook or email)
-- [ ] Define one simple **SLO** on `web` (e.g. 99.5% successful requests over the session) and track it. Decide and document whether a "degraded" page (one backend down) counts as success.
+- [ ] `ServiceMonitor`s for `web` and `items` so request and error rates show up in Prometheus
+- [ ] Use the built-in kube-prometheus-stack dashboards and alert rules (crash-looping pods, NotReady nodes, and so on); read the rules you rely on until you understand them
+- [ ] One custom alert from PM-001: on-demand Karpenter nodes present for more than 15 minutes
+- [ ] Route Alertmanager to one free channel (email or a Discord/Slack webhook)
 
-**Done when:** an induced failure triggers an alert you actually receive.
+**Done when:** an induced failure sends you an alert.
 
 ---
 
-### Phase 5 — Day-2 operations (2–3 sessions) ⭐
+### Phase 5: Day-2 operations (2 sessions) ⭐
 
-This is the heart of the project. Log everything in `docs/upgrade-log.md` and runbooks.
+**5a. The EKS minor-version upgrade** (the most valuable artifact, so do it first)
+- [ ] Confirm the target version is available and in standard support (`aws eks describe-cluster-versions`)
+- [ ] **Pre-flight:** deprecated/removed API scan (`kubent` or `pluto`), EKS Upgrade Insights, release notes for the target version, add-on and Helm chart compatibility
+- [ ] **Order:** Helm add-ons that don't support the target version (**Karpenter especially**; also LB controller, External Secrets, kube-prometheus-stack), each checked against its compatibility matrix and bumped through GitOps → control plane → managed add-ons → system node group (rolling) → Karpenter nodes (drift replaces them) → any remaining Helm add-on bumps
+- [ ] All through Terraform/GitOps; load running throughout; record errors and timings in `docs/upgrade-log.md`
+- [ ] Write up what you'd do in production: change window, rollback plan, comms
 
-**5a. Node drain with PDBs**
-- [ ] `kubectl drain` a system node and a Karpenter node while load runs. Confirm the PDB is respected and there are zero errors.
-- [ ] Set a deliberately bad PDB (`minAvailable` equal to the replica count) and watch the drain block. Document how you'd find and fix that in production.
-- [ ] Drain the node running Postgres: its PDB blocks the drain. Write the runbook for planned database maintenance (announce, accept the downtime, drain, watch the EBS volume detach and reattach, verify `items` recovers).
+**5b. Drains and Karpenter**
+- [ ] `kubectl drain` a Karpenter node under load; confirm PDBs hold and zero requests fail
+- [ ] Set a PDB with `minAvailable` equal to the replica count, watch the drain block, and write the "drain is stuck" runbook
+- [ ] Drain the Postgres node: its PDB blocks it. Write the planned-database-maintenance runbook (accept downtime, drain, watch EBS detach/reattach, verify `items` recovers)
+- [ ] Load up → watch Karpenter provision → remove load → watch consolidation
+- [ ] Hit the NodePool `limits`, observe `Pending` pods, and write the "pods stuck Pending" runbook
 
-**5b. Karpenter behaviour**
-- [ ] Scale the app up with load → watch Karpenter provision nodes → remove load → watch consolidation
-- [ ] Hit the NodePool `limits` and observe `Pending` pods. Write the runbook for "pods stuck Pending."
-- [ ] Simulate a spot interruption (or terminate a spot instance) and observe the reschedule
-
-**5c. The EKS minor-version upgrade** (the single most valuable artifact)
-- [ ] **Pre-flight:** check deprecated/removed APIs (`kubent` or `pluto`), check EKS Upgrade Insights in the console/CLI, read the Kubernetes release notes for the target version, check add-on and Helm chart compatibility
-- [ ] **Order:** control plane → EKS managed add-ons (`vpc-cni`, `coredns`, `kube-proxy`, `ebs-csi`, pod identity agent) → system node group (rolling) → Karpenter nodes (drift replaces them when the AMI changes) → Helm-based add-ons if needed
-- [ ] Run load throughout. Record any errors and timings.
-- [ ] All via Terraform/GitOps changes, not console clicks
-- [ ] Write it up: what you checked, what order, what happened, what you'd do differently, and how you'd run it in production (change window, rollback plan, comms)
-
-**5d. Rollback via GitOps**
-- [ ] Ship a broken image tag via a git commit to the app repo → observe → roll back with `git revert` → document the time to recover
-
-**5e. Optional: progressive delivery**
-- [ ] Add Argo Rollouts as a platform add-on and convert `web` from a `Deployment` to a canary `Rollout` with an `AnalysisTemplate` on its 5xx rate (kind-api's prod overlay has a starting point). Ship a bad version and watch the analysis abort it before full rollout.
+**5c. Rollback via GitOps**
+- [ ] Bump `items` to a broken image tag → observe → `git revert` the tag commit → record time to recover
 
 **Done when:** the upgrade log and runbooks exist and you can explain every step from memory.
 
 ---
 
-### Phase 6 — Failure drills / game days (2–3 sessions) ⭐
+### Phase 6: Failure drills (2 sessions) ⭐
 
-For each drill: **hypothesis → inject → observe (alerts, dashboards, `kubectl`) → mitigate → postmortem.** Time-box investigation as if it were a real incident.
+For each drill: **hypothesis → inject → observe (alerts, dashboards, `kubectl`) → mitigate → postmortem**, time-boxed like a real incident. PM-001 and PM-002 already count, so run these four:
 
 | # | Drill | How to inject | What you should learn |
 |---|---|---|---|
-| 1 | OOMKill | Call `/leak` on `items`, or set its memory limit below real usage | Reading `OOMKilled` / exit 137, sizing limits, requests vs limits |
-| 2 | Bad rollout | Image with failing readiness probe | How readiness gates traffic, `maxUnavailable`, ArgoCD rollback |
-| 3 | Node loss | Terminate an EC2 node from the console | Pod eviction timing, PDB/spread value, Karpenter replacement |
-| 4 | DNS failure | Break the CoreDNS ConfigMap or scale CoreDNS to 0 | How cluster DNS works, symptoms that look unrelated at first |
-| 5 | IAM / identity failure | Remove a permission from the External Secrets or LB controller role | Reading controller logs, AccessDenied debugging, Pod Identity troubleshooting |
-| 6 | Capacity exhaustion | Lower NodePool `limits`, scale up the app | `Pending` pods, scheduler events, autoscaler limits |
-| 7 | Blocked drain | Over-strict PDB during a node upgrade | Why upgrades stall, safe PDB design |
-| 8 | Certificate / ingress break | Point the Ingress at the wrong service port, or break the DNS-01 permission | Following the request path: DNS → ALB → target group → pod |
-| 9 | Slow dependency | `/slow?ms=5000` on `feed`, or block its egress | Timeouts and fallbacks: does `web` degrade or hang? How latency spreads through a call chain |
-| 10 | Database pod killed | Delete the Postgres pod under load | Readiness vs liveness: `items` should go unready, not crash-loop; recovery time |
-| 11 | Database node lost | Terminate the EC2 node running Postgres | EBS AZ pinning, volume detach/attach delays, why production uses RDS Multi-AZ |
-| 12 | Wrong secret | Change the feed token in Secrets Manager on one side only | Tracing 403s back through External Secrets refresh to a config mismatch |
-| 13 | NetworkPolicy blocks a path | Remove the `web` → `items` allow rule | Symptoms that look like a service outage, and how to tell a network block from a crash |
+| 1 | Bad rollout | Image whose readiness probe fails | How readiness gates traffic, `maxUnavailable`, rollback |
+| 2 | Node loss | Terminate a Karpenter (spot) EC2 instance under load | Eviction timing, PDB value, Karpenter replacement, interruption handling |
+| 3 | Database node lost | Terminate the EC2 node running Postgres | EBS AZ pinning, detach/attach delays, `items` going unready (not crash-looping), why production uses RDS Multi-AZ |
+| 4 | OOMKill | Set `items`' memory limit below real usage | Reading `OOMKilled` / exit 137, requests vs limits |
 
-Drills 9–13 need the three-service app from Phase 3. Pick at least six drills in total, mixing platform failures (1–8) and dependency failures (9–13).
-
-Optional stretch: run a drill "blind" by writing a script that injects a random failure without telling you which. It's closer to a real incident.
-
-**Done when:** at least 6 postmortems exist in `docs/postmortems/`.
+**Done when:** 6 postmortems exist in `docs/postmortems/`.
 
 ---
 
-### Phase 7 — Triage agent integration (1 session)
-
-- [ ] Point the triage agent's MCP server at the EKS cluster (kubeconfig + the Prometheus endpoint via port-forward)
-- [ ] Replay 3–4 drills from Phase 6 and record how the agent diagnosed them vs how you did
-- [ ] Note where the agent got it wrong. That honesty is a strength in an interview.
-- [ ] Short demo GIF or video for the README
-
----
-
-### Phase 8 — Packaging for interviews (1 session)
+### Phase 7: Packaging for interviews (1 session)
 
 - [ ] Top-level README: problem, architecture diagram, what it demonstrates, how to run it, cost notes
-- [ ] Link the upgrade log and best 3 postmortems prominently
-- [ ] Resume bullets (honest framing — see §10)
-- [ ] Prepare 5 interview stories (STAR format), each tied to an artifact:
-  1. The upgrade
-  2. The hardest drill to debug
-  3. A design trade-off (e.g. Pod Identity vs IRSA, single NAT)
-  4. A cost decision
-  5. Something that surprised you
+- [ ] Link the upgrade log and the best 3 postmortems prominently
+- [ ] Resume bullets (§9)
+- [ ] Five STAR stories, each tied to an artifact: the upgrade; the hardest drill; a design trade-off (Postgres in-cluster vs RDS, or single NAT); a cost decision (PM-001); something that surprised you (PM-002)
 
 ---
 
 ## 7. Session runbook
 
 **Spin-up (target < 25 min)**
-1. `./scripts/up.sh` (Terraform apply, update kubeconfig)
-2. Wait for ArgoCD root app to be Synced/Healthy
-3. Confirm `https://demo.lab.thisisadomain.men` responds (from Phase 3)
-4. Note the start time in the session log
+1. `./scripts/up.sh`
+2. Wait for the ArgoCD root app to be Synced/Healthy
+3. From Phase 3: confirm the ALB URL responds
 
 **Teardown (never skip)**
-1. Delete resources that controllers created *outside* Terraform state, **in this order**:
-   - Delete `Ingress` objects → wait for the ALB to be gone (otherwise the VPC destroy will hang on ENIs/security groups)
-   - Delete Karpenter `NodePool`s → wait for Karpenter nodes to terminate
-   - Delete PVCs → confirm EBS volumes are released
-   - ExternalDNS should clean up its records; verify in Route 53
-2. `terraform destroy`
-3. `./scripts/leak-check.sh`: no load balancers, ENIs, EBS volumes, EC2 instances, or stray DNS records tagged/associated with the lab
-4. Check Billing → Cost Explorer the next day for the first few sessions
+1. Delete the Ingress → wait for the ALB to disappear (otherwise the VPC destroy hangs on ENIs/security groups)
+2. Delete Karpenter `NodePool`s → wait for Karpenter nodes to terminate
+3. Delete PVCs → confirm the EBS volumes are released
+4. `terraform destroy`
+5. `./scripts/leak-check.sh` must exit 0
 
-`down.sh` should automate steps 1–3. Getting teardown right is itself a good interview story about controller-managed resources and Terraform state boundaries.
+`down.sh` automates this.
 
 ---
 
-## 8. Timeline (indicative)
+## 8. Timeline
 
-| Week | Focus |
+| Session | Focus |
 |---|---|
-| 1 | Phase 0 + Phase 1 |
-| 2 | Phase 2 |
-| 3 | Phase 3a–3b (DNS/TLS, ECR, CI) |
-| 4 | Phase 3c–3d (three services, Postgres, hardening) + Phase 4 |
-| 5 | Phase 5 (drain, Karpenter, rollback) |
-| 6 | Phase 5c (upgrade) + start Phase 6 |
-| 7 | Phase 6 drills |
-| 8 | Phase 7 + Phase 8 |
+| 1 | ADR-001, add ECR repos to `bootstrap/` and apply, finish `web`, push images (all but apply and push done 2026-12-19) |
+| 2 | Phase 3c manifests, first deploy, zero-downtime rollout test; Phase 4 |
+| 3 | 5a: the upgrade |
+| 4 | 5b drains/Karpenter + 5c rollback |
+| 5 | Drills 1 and 2 |
+| 6 | Drills 3 and 4 |
+| 7 | Phase 7 packaging |
 
-Roughly 14–17 sessions in total. If you're short on time, the **minimum viable version** is Phases 0–3, the upgrade (5c), and four drills from Phase 6.
+**Minimum viable version** if time runs short: Phase 3, the upgrade (5a) and two drills.
 
 ---
 
-## 9. Templates
+## 9. Honest resume framing
 
-### Postmortem template (`docs/postmortems/NNN-title.md`)
+Under **Projects**, not under your employer:
+
+- *"Built and operated an ephemeral, production-shaped EKS platform (Terraform, ArgoCD, Karpenter, AWS Load Balancer Controller, External Secrets, Prometheus), fully reproducible from code."*
+- *"Performed an EKS minor-version upgrade under live load (control plane, managed add-ons, node groups) and documented a repeatable upgrade runbook."*
+- *"Ran failure drills (node loss, stateful node loss, bad rollout, OOMKill) and wrote postmortems with detection gaps and remediation, including a silent spot-to-on-demand fallback found in testing."*
+
+Pair it with your real production experience (AWS operations, incident handling, observability): *production operations experience + hands-on Kubernetes operations depth*.
+
+---
+
+## 10. Optional extras (only after Phase 7)
+
+None of these count towards done. They're here so good ideas have a home instead of growing the main plan.
+
+- **CI delivery pipeline:** GitHub Actions OIDC role scoped to ECR, multi-arch build and push, and an automated image-tag commit to the gitops repo (deploy key or fine-grained token)
+- **Domain and TLS:** Route 53 zone for `lab.thisisadomain.men` delegated from Cloudflare, ExternalDNS, cert-manager DNS-01 (staging, then production issuers), and an ExternalDNS check in `leak-check.sh`.
+- **IRSA for one controller**, to compare it with Pod Identity hands-on
+- **Hardening:** default-deny `NetworkPolicy` (needs VPC CNI network policy enabled), read-only root filesystem, `topologySpreadConstraints` across AZs
+- **App fault endpoints** (`/leak`, `/cpu`, `/slow`) and a degraded-page fallback in `web`, enabling a slow-dependency drill
+- **More observability:** a custom RED dashboard, an SLO on `web`, `postgres-exporter`
+- **More drills:** DNS failure (CoreDNS), IAM failure (remove a controller permission), capacity exhaustion, Ingress misconfiguration, Postgres pod killed
+- **Triage agent:** point the k8s triage agent at the cluster and replay drills
+- **Progressive delivery / chaos:** Argo Rollouts canary, Chaos Mesh, AWS FIS
+- `docker-compose.yml` for local development; a third service
+
+---
+
+## 11. Templates
+
+ADR: `docs/adr/000-template.md`. Upgrade log: `docs/upgrade-log.md`.
+
+### Postmortem (`docs/postmortems/NNN-title.md`)
 
 ```markdown
 # PM-NNN: <short title>
@@ -455,96 +311,34 @@ Roughly 14–17 sessions in total. If you're short on time, the **minimum viable
 **Date:** YYYY-MM-DD   **Duration:** <detection → recovery>   **Severity:** <S1–S4 if this were prod>
 
 ## Summary
-Two or three sentences: what broke, impact, how it was fixed.
-
 ## Impact
-What users would have seen. Error rate / latency from Grafana. SLO budget consumed.
-
 ## Timeline
 | Time | Event |
 |---|---|
-| hh:mm | Fault injected (<how>) |
-| hh:mm | First signal (alert / dashboard / user-facing error) |
-| hh:mm | Hypothesis 1 … (ruled out because …) |
-| hh:mm | Root cause identified |
-| hh:mm | Mitigation applied |
-| hh:mm | Recovered and verified |
-
 ## Root cause
-Technical explanation. Include the key `kubectl describe` / log / event output.
-
 ## Detection
-How it was detected, and how long it took. Would the alerts have caught it? Should they have?
-
 ## What went well / what was hard
-
 ## Action items
-- [ ] Alert / runbook / config change that would prevent or shorten this next time
-
 ## Interview notes
 One-paragraph version you'd say out loud.
 ```
 
-### ADR template (`docs/adr/NNN-title.md`)
-
-```markdown
-# ADR-NNN: <decision>
-**Status:** Accepted   **Date:** YYYY-MM-DD
-## Context
-## Decision
-## Alternatives considered
-## Consequences (incl. what production would do differently)
-```
-
-### Upgrade log skeleton (`docs/upgrade-log.md`)
-
-```markdown
-# EKS upgrade: 1.X → 1.Y
-## Pre-flight
-- Deprecated API scan (tool + output):
-- Upgrade Insights findings:
-- Add-on / chart compatibility matrix:
-- Rollback plan:
-## Execution (timestamps)
-1. Control plane:
-2. Managed add-ons:
-3. System node group:
-4. Karpenter nodes (drift):
-5. Helm add-ons:
-## Observed impact (load test results during upgrade)
-## Issues hit
-## What I'd do in production (change window, comms, canary cluster, etc.)
-```
-
 ---
 
-## 10. Honest resume framing
+## 12. Interview questions this project should let you answer
 
-Use wording you can defend under questioning. For example:
-
-- *"Built and operated a production-grade EKS platform (Terraform, ArgoCD, Karpenter, AWS Load Balancer Controller, External Secrets, cert-manager, Prometheus) with fully reproducible, ephemeral environments."*
-- *"Performed an EKS minor-version upgrade under live load (control plane, managed add-ons, node groups) with zero failed requests, and documented a repeatable upgrade runbook."*
-- *"Ran 8 failure-injection game days (OOMKill, node loss, DNS failure, IAM misconfiguration, capacity exhaustion) and authored postmortems with detection and remediation actions."*
-
-Place it under **Projects**, not under your employer. Pair it with your real production experience (AWS operations, incident handling, observability) so the two together tell the story: *production operations experience + hands-on depth in Kubernetes operations*.
-
----
-
-## 11. Interview questions this project should let you answer
-
-- A pod is stuck in `Pending`. Walk me through how you'd debug it.
+- A pod is stuck in `Pending`. How do you debug it?
 - How do you upgrade an EKS cluster with zero downtime? What can go wrong?
 - What happens when a node dies? How long until pods are rescheduled, and why?
 - Requests vs limits: how do you size them, and what happens when you get them wrong?
 - How do pods get AWS credentials? Compare IRSA and Pod Identity.
 - How does traffic get from the internet to your pod on EKS?
 - Why would a `kubectl drain` hang?
-- How do you roll back a bad deploy in a GitOps setup?
+- How do you roll back a bad deploy with GitOps?
 - What does Karpenter do differently from Cluster Autoscaler?
-- A dependency is down. What should liveness and readiness probes do, and why?
+- A dependency is down. What should liveness and readiness probes do?
 - What happens to a stateful pod and its volume when its node dies?
 - Would you run a database in Kubernetes? When, and when not?
-- How does your CI push images without storing AWS keys?
 - Tell me about an incident you debugged.
 
-If you can answer each of these with "here's what happened when I did it," the project has done its job.
+If you can answer each with "here's what happened when I did it," the project has done its job.
